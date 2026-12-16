@@ -4795,6 +4795,35 @@ trailer << /Root 1 0 R >>
     assert!(matches!(a.call("accessibility_set_alt", &json!({ "doc": fd, "figure": 6, "alt": "x" })), Err(ToolError::Failed(_))));
 }
 
+/// #7459: Listing tags reads table attributes assigned through the structure class map.
+#[test]
+fn accessibility_tags_reads_table_attributes_from_classes() {
+    let dir = workdir("a11y-table-classes");
+    let pdf = pdf_of(&[
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 4 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /StructTreeRoot /K 5 0 R /ClassMap 10 0 R >>",
+        "<< /Type /StructElem /S /Table /P 4 0 R /K 6 0 R /C [/Unknown /First /Second] >>",
+        "<< /Type /StructElem /S /TR /P 5 0 R /K [7 0 R 8 0 R 9 0 R] >>",
+        "<< /Type /StructElem /S /TH /P 6 0 R /C /Header >>",
+        "<< /Type /StructElem /S /TH /P 6 0 R /A [<< /O /Table /Scope /Row >> 3] /C /Header /R 3 >>",
+        "<< /Type /StructElem /S /TH /P 6 0 R /A [<< /O /Layout >> 2] /C [/Unknown /Header] /R 2 >>",
+        "<< /First << /O /Table /Summary (Opening hours by day) >> /Second << /O /Table /Summary (Other) >> /Header 11 0 R >>",
+        "[<< /O /Layout >> << /O /Table /Scope /Column >>]",
+    ]);
+    std::fs::write(dir.join("classed-table.pdf"), pdf).unwrap();
+    let mut a = auto(&dir);
+    let fd = ok(&mut a, "doc_open", json!({ "path": "classed-table.pdf" }))["doc"].as_u64().unwrap();
+    let result = ok(&mut a, "accessibility_tags", json!({ "doc": fd }));
+    let tag = |object: u64| result["tags"].as_array().unwrap().iter().find(|tag| tag["object"] == object).unwrap();
+    assert_eq!(
+        [&tag(5)["summary"], &tag(7)["scope"], &tag(8)["scope"], &tag(9)["scope"]],
+        [&json!("Opening hours by day"), &json!("Column"), &json!("Row"), &json!("Column")],
+        "table summary and header scopes must follow direct attribute and class order",
+    );
+}
+
 /// A table's summary and a header cell's scope are set through `accessibility_set_tag_property`
 /// (#4103, #4104): the summary clears the table-summary finding, both are listed with the tags,
 /// undone, and saved.
@@ -5910,11 +5939,60 @@ fn exporting_all_images_through_tools() {
     let r = ok(&mut a, "doc_export_all_images", json!({ "doc": made, "folder": "imgs" }));
     assert_eq!(r["count"], 2, "{r}");
     let files: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-    assert!(files[0].ends_with("_Page_1_Image_0001.png") && files[1].ends_with("_Page_2_Image_0002.jpg"), "{files:?}");
+    assert!(files[0].ends_with("_Page_1_Image_1.png") && files[1].ends_with("_Page_2_Image_2.jpg"), "{files:?}");
     assert_eq!(std::fs::read(files[1]).unwrap(), std::fs::read(dir.join("src/a_page_2.jpg")).unwrap(), "JPEG unchanged");
     assert!(std::fs::read(files[0]).unwrap().starts_with(b"\x89PNG"));
     assert_eq!(ok(&mut a, "doc_export_all_images", json!({ "doc": made, "folder": "imgs2", "pages": [2] }))["count"], 1);
     assert_eq!(ok(&mut a, "doc_export_all_images", json!({ "doc": made, "folder": "imgs3", "min_size": 10000 }))["count"], 0);
+    // #2208: ten images on one page are numbered to the image count's two digits, not the page
+    // count's one.
+    std::fs::write(dir.join("ten.pdf"), one_page_with_images(10)).unwrap();
+    let ten = ok(&mut a, "doc_open", json!({ "path": "ten.pdf" }))["doc"].as_u64().unwrap();
+    let r = ok(&mut a, "doc_export_all_images", json!({ "doc": ten, "folder": "ten" }));
+    let files: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(files.len(), 10, "{r}");
+    assert!(files[0].ends_with("ten_Page_1_Image_01.png") && files[9].ends_with("ten_Page_1_Image_10.png"), "{files:?}");
+}
+
+/// A one-page PDF drawing `n` distinct 1×1 gray images side by side, for exports whose names
+/// pad the image number to the image count.
+fn one_page_with_images(n: usize) -> Vec<u8> {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} 20] /Contents 4 0 R /Resources << /XObject << {} >> >> >>",
+            20 * n,
+            (0..n).map(|k| format!("/Im{k} {} 0 R", 5 + k)).collect::<String>()
+        ),
+    ];
+    let content: String = (0..n).map(|k| format!("q 10 0 0 10 {} 5 cm /Im{k} Do Q ", 20 * k + 5)).collect();
+    objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+    }
+    for k in 0..n {
+        offsets.push(out.len());
+        out.extend(
+            format!(
+                "{} 0 obj\n<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n",
+                5 + k
+            )
+            .bytes(),
+        );
+        out.push((k * 20) as u8);
+        out.extend(b"\nendstream\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).bytes());
+    for o in &offsets {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).bytes());
+    out
 }
 
 #[test]
@@ -7189,6 +7267,19 @@ fn helvetica_page(body: &str) -> Vec<u8> {
     }
     out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
     out
+}
+
+#[test]
+fn text_paragraphs_marks_text_drawn_as_a_clipping_path() {
+    // #4786: a caller sees up front which paragraphs text_edit refuses (#3447).
+    let dir = workdir("clipping-paragraphs");
+    std::fs::write(dir.join("clip.pdf"), helvetica_page("BT /F1 24 Tf 100 700 Td (Ink) Tj ET\nBT /F1 24 Tf 7 Tr 100 400 Td (Mask) Tj ET")).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "clip.pdf" }))["doc"].as_u64().unwrap();
+    let paras = ok(&mut a, "text_paragraphs", json!({ "doc": doc, "page": 1 }));
+    let listed: Vec<_> = paras["paragraphs"].as_array().unwrap().iter().map(|p| (p["text"].as_str(), p.get("clipping").cloned())).collect();
+    assert_eq!(listed, [(Some("Ink"), None), (Some("Mask"), Some(json!(true)))], "{paras}");
+    assert!(a.call("text_edit", &json!({ "doc": doc, "page": 1, "paragraph": 2, "text": "x" })).is_err());
 }
 
 #[test]
@@ -15540,6 +15631,43 @@ fn clearing_a_kids_default_through_tools_does_not_bring_back_its_parents() {
     assert!(city["value"].is_null() || city["value"] == "", "reset clears it rather than restoring the parent's Main St: {}", city["value"]);
 }
 
+/// A PDF that positions a raised footnote and the following body text separately.
+fn raised_footnote_page(marker_x: f64, following_x: f64) -> Vec<u8> {
+    helvetica_page(&format!(
+        "BT /F1 15 Tf 30 700 Td (The plan was filed by Mira L.) Tj ET \
+         BT /F1 15 Tf 30 682 Td (Fenn) Tj ET \
+         BT /F1 9 Tf {marker_x} 688 Td (3) Tj ET \
+         BT /F1 15 Tf {following_x} 682 Td (. The parcel is now surveyed.) Tj ET",
+    ))
+}
+
+#[test]
+fn rounded_footnote_advance_keeps_the_two_rows_in_one_paragraph() {
+    let dir = workdir("rounded-footnote");
+    // The 9 pt Helvetica digit advances 5.004 pt. A tenth-point position loses 0.004 pt.
+    std::fs::write(dir.join("footnote.pdf"), raised_footnote_page(64.2, 69.2)).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "footnote.pdf" }))["doc"].as_u64().unwrap();
+    let listed = ok(&mut a, "text_paragraphs", json!({ "doc": doc, "page": 1 }));
+    assert_eq!(listed["count"], 1, "there is only one editable box: {listed}");
+    let paragraph = &listed["paragraphs"][0];
+    assert_eq!(paragraph["rows"].as_array().unwrap().len(), 2, "{paragraph}");
+    assert_eq!(paragraph["editor_text"], "The plan was filed by Mira L.\nFenn3. The parcel is now surveyed.");
+}
+
+#[test]
+fn footnote_tolerance_does_not_join_overprinted_runs() {
+    let dir = workdir("overprinted-footnote");
+    let mut a = auto(&dir);
+    let overprint = helvetica_page("BT /F1 15 Tf 30 700 Td (The plan was filed by Mira L.) Tj ET BT /F1 9 Tf 70 706 Td (OVERPRINT) Tj ET");
+    for (path, bytes) in [("larger-overlap.pdf", raised_footnote_page(64.2, 68.2)), ("overprint.pdf", overprint)] {
+        std::fs::write(dir.join(path), bytes).unwrap();
+        let doc = ok(&mut a, "doc_open", json!({ "path": path }))["doc"].as_u64().unwrap();
+        let listed = ok(&mut a, "text_paragraphs", json!({ "doc": doc, "page": 1 }));
+        assert_eq!(listed["count"], 2, "{path} must stay split: {listed}");
+    }
+}
+
 /// #2517, through the same tools as the report. One blank line is two paragraphs, and editing
 /// the first leaves the second. The neighbour at y=656.8 is one blank line below (two 14.4 pt
 /// leadings under the second row). Growing the first paragraph, saving, reopening and editing
@@ -16752,6 +16880,52 @@ fn comments_copy_and_paste_between_documents_through_tools() {
     assert!(a.call("comments_copy", &json!({ "doc": src, "comments": [[9, 9]] })).is_err(), "no such comment");
     assert!(matches!(a.call("comments_copy", &json!({ "doc": src, "comments": [[2]] })), Err(ToolError::InvalidArgs(_))));
     assert_eq!(ok(&mut a, "comment_list", json!({ "doc": src }))["comments"].as_array().unwrap().len(), 2, "the source is untouched");
+}
+
+/// #7684: a sticky note is NoRotate, so on a turned page it is drawn upright about its upper-left
+/// corner, not where its `/Rect` lies. A note pasted `at` a point is centred there as it is drawn,
+/// on a page turned any quarter (with a crop box off the origin), not one icon away from it.
+#[test]
+fn a_pasted_sticky_note_is_centred_at_the_point_on_a_turned_page() {
+    let page = |turn: u16| format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 270] /CropBox [20 35 260 235] /Rotate {turn} >>");
+    let objs: Vec<String> = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".into(),
+        page(0),
+        page(90),
+        page(180),
+        page(270),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for o in offsets {
+        bytes.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes());
+    let dir = workdir("paste-turned-note");
+    std::fs::write(dir.join("turned.pdf"), bytes).unwrap();
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "turned.pdf" }))["doc"].as_u64().unwrap();
+    // The note is made and copied on the unturned page 1.
+    ok(&mut a, "comment_add", json!({ "doc": doc, "page": 1, "type": "note", "at": [20, 20], "contents": "Inspection note" }));
+    let listed = ok(&mut a, "comment_list", json!({ "doc": doc, "page": 1 }));
+    let pairs: Vec<Value> = listed["comments"].as_array().unwrap().iter().map(|c| json!([c["page"], c["index"]])).collect();
+    let xfdf = ok(&mut a, "comments_copy", json!({ "doc": doc, "comments": pairs }))["xfdf"].as_str().unwrap().to_owned();
+    assert!(xfdf.contains("norotate"), "a sticky note is NoRotate: {xfdf}");
+    for page in 1..=4 {
+        ok(&mut a, "comments_paste", json!({ "doc": doc, "page": page, "xfdf": xfdf, "at": [70, 65] }));
+        let list = ok(&mut a, "comment_list", json!({ "doc": doc, "page": page }));
+        let r: Vec<f64> =
+            list["comments"].as_array().unwrap().last().unwrap()["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let centre = [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0];
+        assert!((centre[0] - 70.0).abs() < 0.01 && (centre[1] - 65.0).abs() < 0.01, "page {page}: drawn at {r:?}, centre {centre:?}");
+    }
 }
 
 /// A bitmap Type 3 font drawn with a flipped font matrix under a flipped text matrix (as TeX's
