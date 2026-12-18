@@ -954,7 +954,7 @@ impl Walk {
         let (new_items, removed) = show(scope, &self.gs, &mut self.tm, &items);
         if (4..=7).contains(&mode) {
             self.clip_removed |= removed > 0 && !self.gs.font.type3;
-            self.clip_kept |= !self.gs.font.type3 && new_items.iter().any(|item| matches!(item, Object::String(s) if !s.bytes.is_empty()));
+            self.clip_kept |= !self.gs.font.type3 && shows_an_outline(&self.gs.font, &new_items);
         }
         if removed == 0 {
             return Some(op);
@@ -1079,6 +1079,19 @@ fn clean_replacements(
 /// Lay out a shown string (or `TJ` array) glyph by glyph, advancing `tm`. Returns the `TJ`
 /// items with the glyphs under a region replaced by displacements, and how many were removed.
 /// In apply mode the runs removed under each region are also handed to `scope.removed`.
+/// Whether the strings of a show's `items` hold a glyph that can have an outline: one whose text isn't known, or is
+/// something other than white space. A space adds nothing to a text clip, so a clipping show that keeps only spaces
+/// keeps no clip, and the text object still needs its empty one (#10307).
+fn shows_an_outline(font: &Metrics, items: &[Object]) -> bool {
+    items.iter().any(|item| match item {
+        Object::String(s) => font
+            .codes(&s.bytes)
+            .into_iter()
+            .any(|(code, _)| font.text_of(code).is_none_or(|text| text.is_empty() || !text.chars().all(char::is_whitespace))),
+        _ => false,
+    })
+}
+
 fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (Vec<Object>, usize) {
     let f = &gs.font;
     let size = gs.size;
@@ -1424,6 +1437,9 @@ fn xobject(
             }
             let mut dict = s.dict.clone();
             dict.remove(b"Length");
+            // The form's own XMP packet describes it as it drew before, and may carry a thumbnail
+            // of it (`xmp:Thumbnails`), as an image's may (#7981).
+            dict.remove(b"Metadata");
             if new_data.is_some() {
                 // As for page content streams: the source text of an added item (Edit ▸ Add
                 // content) would keep what the rewrite removed.
@@ -1486,8 +1502,12 @@ fn xobject(
         // fills or, when it has a `/BBox`, the box a form would draw in: either one under a mark
         // counts. Both are read as the proof reads a form's, entries by reference included; a
         // `/Matrix` or `/BBox` that is present but malformed leaves its place unknown, so it counts
-        // as under a mark rather than as outside every one.
+        // as under a mark rather than as outside every one. With no mark at all (Remove Hidden
+        // Information reads hidden text and layers so), no place is under one, malformed or not.
         _ => {
+            if scope.rects.is_empty() {
+                return None;
+            }
             let unit = gs.ctm.bbox([0.0, 0.0, 1.0, 1.0]);
             let framed = match (crate::verify::matrix_of(doc, &s.dict), crate::verify::bbox_of(doc, &s.dict)) {
                 (Ok(m), Ok(bbox)) => bbox.is_some_and(|b| scope.hits(m.then(&gs.ctm).bbox(b))),
